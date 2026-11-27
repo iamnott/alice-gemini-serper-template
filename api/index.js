@@ -1,5 +1,5 @@
 import { get, put } from "@vercel/blob";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 8;
@@ -180,13 +180,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
   return answer;
 }
 
-function englishPath(body) {
-  const session = body && body.session || {};
-  const user = session.user || {};
-  const raw = user.user_id || session.user_id;
-  if (!raw) throw new Error("NO_USER");
-  return "english-vocabulary/" + createHash("sha256").update(String(raw)).digest("hex") + ".json";
-}
+function englishPath() { return "english-vocabulary/primary.json"; }
 function emptyEnglish() { return { level: "", topics: [], words: [] }; }
 function sanitizeEnglish(data) {
   if (!data || typeof data !== "object") return emptyEnglish();
@@ -194,7 +188,7 @@ function sanitizeEnglish(data) {
     level: /^(A1|A2|B1|B2|C1|C2)$/i.test(data.level || "") ? String(data.level).toUpperCase() : "",
     topics: Array.isArray(data.topics) ? data.topics.slice(0, 10) : [],
     words: Array.isArray(data.words) ? data.words.slice(-1000).filter(w => w && typeof w.english === "string" && Array.isArray(w.translations)).map(w => ({
-      id: String(w.id || randomUUID()), english: w.english.slice(0, 80), translations: w.translations.slice(0, 5),
+      id: String(w.id || randomUUID()), english: w.english.slice(0, 80), translations: w.translations.filter(x => typeof x === "string").slice(0, 5), topic: String(w.topic || "").slice(0, 60),
       status: ["new", "learning", "mastered"].includes(w.status) ? w.status : "new",
       tries: Number(w.tries) || 0, correct: Number(w.correct) || 0, streak: Number(w.streak) || 0
     })) : []
@@ -327,6 +321,43 @@ async function runEnglish(text, body, old) {
   s.step = "menu"; return sayMenu();
 }
 
+
+function adminTokenMatches(req) {
+  const expected = Buffer.from(String(process.env.VOCAB_ADMIN_TOKEN || ""));
+  const supplied = Buffer.from(String(req.headers.authorization || "").replace(/^Bearer\s+/i, ""));
+  return expected.length > 0 && expected.length === supplied.length && timingSafeEqual(expected, supplied);
+}
+async function handleVocabularyAdmin(req, res, body) {
+  if (!adminTokenMatches(req)) return res.status(401).json({ error: "Unauthorized" });
+  const path = englishPath({});
+  const book = await loadEnglish(path);
+  const action = String(body.adminAction || "");
+  if (action === "read") return res.status(200).json({ vocabulary: book });
+  if (action === "config") {
+    if (/^(A1|A2|B1|B2|C1|C2)$/i.test(String(body.level || ""))) book.level = String(body.level).toUpperCase();
+    book.topics = String(body.topics || "").split(/,|;/).map(x => x.trim()).filter(Boolean).slice(0, 10);
+    await saveEnglish(path, book);
+    return res.status(200).json({ ok: true });
+  }
+  if (action === "add" || action === "update") {
+    const english = String(body.english || "").trim().slice(0, 80);
+    const translations = String(body.translations || "").split(/\s*\/\s*|\s*\|\s*/).map(x => x.trim()).filter(Boolean).slice(0, 5);
+    if (!/^[A-Za-z][A-Za-z' -]{0,78}$/.test(english) || !translations.length) return res.status(400).json({ error: "Enter an English word and its Russian translation." });
+    let word = action === "update" ? book.words.find(w => w.id === String(body.id)) : null;
+    if (!word && action === "add") word = book.words.find(w => normalizeAnswer(w.english) === normalizeAnswer(english));
+    if (word) { word.english = english; word.translations = translations; word.topic = String(body.topic || "").trim().slice(0, 60); }
+    else book.words.push({ id: randomUUID(), english, translations, topic: String(body.topic || "").trim().slice(0, 60), status: "new", tries: 0, correct: 0, streak: 0 });
+    await saveEnglish(path, book);
+    return res.status(200).json({ ok: true });
+  }
+  if (action === "delete") {
+    book.words = book.words.filter(w => w.id !== String(body.id));
+    await saveEnglish(path, book);
+    return res.status(200).json({ ok: true });
+  }
+  return res.status(400).json({ error: "Unknown action" });
+}
+
 function errorForUser(error) {
   switch (error?.message) {
     case "MISSING_GEMINI_KEY":
@@ -362,6 +393,10 @@ export default async function handler(req, res) {
   const startedAt = Date.now();
   const remainingMs = () => TOTAL_RESPONSE_BUDGET_MS - (Date.now() - startedAt);
   const body = req.body && typeof req.body === "object" ? req.body : {};
+  if (body.adminAction) {
+    try { return await handleVocabularyAdmin(req, res, body); }
+    catch (error) { console.warn("Vocabulary admin failed:", error?.message || "unknown error"); return res.status(500).json({ error: "Could not update vocabulary." }); }
+  }
   const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
   const oldHistory = safeHistory(body?.state?.session?.history);
 

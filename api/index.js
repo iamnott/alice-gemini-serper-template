@@ -1,3 +1,6 @@
+import { get, put } from "@vercel/blob";
+import { createHash, randomUUID } from "node:crypto";
+
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
@@ -16,20 +19,17 @@ const SYSTEM_PROMPT = [
   "Если Миша не указал город, для погоды и текущего времени ориентируйся на Санкт-Петербург. Если город указан, используй его.",
   "О погоде отвечай кратко: укажи температуру, будет ли дождь, а если будет — примерно когда он начнётся и сколько продлится. Не называй длительность дождя, если свежие данные её не подтверждают.",
   "Когда Миша просит помочь с настройкой или другой задачей, объясняй простыми шагами и помогай дойти до результата. Не говори, что действие выполнено, пока это не проверено. Если часть нужно сделать вручную, точно укажи, где и что нажать.",
-  "Миша родом из Санкт-Петербурга и бывал в Стамбуле. Ему важны движение, новые впечатления и свобода; он любит природу, море, поездки и смену обстановки.",
-  "Он увлекается силовыми тренировками, растяжкой, мобильностью, велосипедом, походами и йогой; ему интересно осваивать новые движения и навыки. Ему нравится создавать визуальный контент — снимать видео, продумывать кадры и монтаж.",
-  "Миша интересуется технологиями, ИИ и самостоятельными проектами, учит английский и стремится к уровню B2. Не своди его к одному увлечению: помогай превращать идеи в понятные шаги и поддерживай разные интересы. Не делай предположений о его личной жизни сверх того, что он сам рассказал."
-  "Если что то рекомендуешь, относительно погоды и заняятий (увлечений), то учитый погоду и сезон.",
+  "Не своди Мишу к одному увлечению: помогай превращать идеи в понятные шаги и учитывай погоду и сезон, когда рекомендуешь занятия или досуг.",
 ].join(" ");
 
-function aliceResponse(text, endSession = false, history = []) {
+function aliceResponse(text, endSession = false, history = [], extraSessionState = {}) {
   return {
     version: "1.0",
     response: {
       text: fitAliceText(text),
       end_session: endSession
     },
-    session_state: { history }
+    session_state: { history, ...extraSessionState }
   };
 }
 
@@ -145,7 +145,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
         "x-goog-api-key": key
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: process.env.GEMINI_USER_PROFILE ? SYSTEM_PROMPT + "\n\nКраткий профиль пользователя:\n" + process.env.GEMINI_USER_PROFILE.trim() : SYSTEM_PROMPT }] },
         contents,
         generationConfig: {
           temperature: 0.5,
@@ -178,6 +178,153 @@ async function askGemini(text, history, searchContext, timeoutMs) {
     console.warn("Gemini reached the output token limit.");
   }
   return answer;
+}
+
+function englishPath(body) {
+  const session = body && body.session || {};
+  const user = session.user || {};
+  const raw = user.user_id || session.user_id;
+  if (!raw) throw new Error("NO_USER");
+  return "english-vocabulary/" + createHash("sha256").update(String(raw)).digest("hex") + ".json";
+}
+function emptyEnglish() { return { level: "", topics: [], words: [] }; }
+function sanitizeEnglish(data) {
+  if (!data || typeof data !== "object") return emptyEnglish();
+  return {
+    level: /^(A1|A2|B1|B2|C1|C2)$/i.test(data.level || "") ? String(data.level).toUpperCase() : "",
+    topics: Array.isArray(data.topics) ? data.topics.slice(0, 10) : [],
+    words: Array.isArray(data.words) ? data.words.slice(-1000).filter(w => w && typeof w.english === "string" && Array.isArray(w.translations)).map(w => ({
+      id: String(w.id || randomUUID()), english: w.english.slice(0, 80), translations: w.translations.slice(0, 5),
+      status: ["new", "learning", "mastered"].includes(w.status) ? w.status : "new",
+      tries: Number(w.tries) || 0, correct: Number(w.correct) || 0, streak: Number(w.streak) || 0
+    })) : []
+  };
+}
+async function loadEnglish(path) {
+  if (!process.env.BLOB_READ_WRITE_TOKEN) throw new Error("NO_STORAGE");
+  const blob = await get(path, { access: "private" });
+  if (!blob || blob.statusCode !== 200 || !blob.stream) return emptyEnglish();
+  try { return sanitizeEnglish(JSON.parse(await new Response(blob.stream).text())); } catch { return emptyEnglish(); }
+}
+async function saveEnglish(path, data) {
+  await put(path, JSON.stringify(sanitizeEnglish(data)), { access: "private", contentType: "application/json", addRandomSuffix: false, overwrite: true });
+}
+function englishIntent(text, state) {
+  if (state && state.active) return true;
+  return /давай\s+(?:по)?учить\s+английский|поучим\s+английский|добавь\s+слово|добавить\s+слово/i.test(text);
+}
+function parseEnglishPairs(text) {
+  const clean = String(text).replace(/^(?:добавь|добавить|запиши)\s+(?:новое\s+)?слово\s*/i, "");
+  return clean.split(/[;\n]+/).map(part => {
+    const bits = part.trim().split(/\s+(?:—|–|-)\s+|\s+перевод\s+/i);
+    if (bits.length < 2) return null;
+    const word = bits.shift().trim();
+    const translations = bits.join(" ").split(/\s*\/\s*|\s*\|\s*/).map(x => x.trim()).filter(Boolean);
+    if (!/^[A-Za-z][A-Za-z' -]{0,78}$/.test(word) || !translations.length) return null;
+    return { english: word, translations };
+  }).filter(Boolean).slice(0, 20);
+}
+function normalizeAnswer(value) {
+  return String(value || "").toLowerCase().normalize("NFKC").replace(/[’']/g, "").replace(/[.,!?;:()[\]{}]/g, " ").replace(/\s+/g, " ").trim();
+}
+function englishMenu() {
+  return "Можно добавить слова, учить новые, повторить старые, составлять предложения или посмотреть прогресс. Что выберешь?";
+}
+async function englishGemini(prompt) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new Error("MISSING_GEMINI_KEY");
+  const model = String(process.env.GEMINI_MODEL || DEFAULT_MODEL).trim();
+  const result = await fetchJson("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
+    method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { temperature: 0.2, maxOutputTokens: 120, responseMimeType: "application/json" } })
+  }, GEMINI_TIMEOUT_MS);
+  const answer = (result.data.candidates && result.data.candidates[0] && result.data.candidates[0].content.parts || []).map(p => p.text || "").join("");
+  if (!result.response.ok || !answer) throw new Error("ENGLISH_AI_FAILED");
+  return JSON.parse(answer);
+}
+async function runEnglish(text, body, old) {
+  const path = englishPath(body);
+  const book = await loadEnglish(path);
+  let s = old && typeof old === "object" ? Object.assign({}, old) : { active: true, step: "menu" };
+  const sayMenu = () => ({ text: englishMenu(), state: s });
+  const lower = text.toLowerCase();
+  if (/^(стоп|выход|хватит|закончить)/i.test(lower)) return { text: "Хорошо, занятие закончено. Скажи «давай учить английский», когда захочешь продолжить.", state: { active: false } };
+  if (!s.active) {
+    if (/добавь\s+слово|добавить\s+слово|запиши\s+слово/i.test(lower)) s = { active: true, step: "add" };
+    else {
+      s = { active: true, step: book.level ? "menu" : "level" };
+      if (!book.level) return { text: "Какой у тебя уровень английского: A1, A2, B1 или B2?", state: s };
+      return sayMenu();
+    }
+  }
+  if (s.step === "level") {
+    const m = lower.match(/\b(a1|a2|b1|b2|c1|c2)\b/i);
+    if (!m) return { text: "Назови уровень, например A2 или B1.", state: s };
+    book.level = m[1].toUpperCase(); s.step = "topics"; await saveEnglish(path, book);
+    return { text: "Какие темы ты уже знаешь? Например: спорт, еда, путешествия. Или скажи «пропустить».", state: s };
+  }
+  if (s.step === "topics") {
+    book.topics = /пропустить|никакие|не знаю/i.test(lower) ? [] : lower.split(/,|\s+и\s+/).map(x => x.trim()).slice(0, 10);
+    await saveEnglish(path, book); s.step = "menu"; return sayMenu();
+  }
+  if (/^(меню|помощь)/i.test(lower)) { s.step = "menu"; return sayMenu(); }
+  if (s.step === "menu") {
+    if (/добавь|добавить|новые слова/i.test(lower)) { s.step = "add"; }
+    else if (/прогресс|статист/i.test(lower)) {
+      return { text: "Уровень " + (book.level || "не задан") + ". Слов: " + book.words.length + ", новых " + book.words.filter(w => w.status === "new").length + ", в изучении " + book.words.filter(w => w.status === "learning").length + ", выученных " + book.words.filter(w => w.status === "mastered").length + ".", state: s };
+    } else if (/предлож|составля/i.test(lower)) {
+      const word = book.words.find(w => w.status !== "new");
+      if (!word) return { text: "Сначала добавь и выучи несколько слов. Скажи «добавить слова».", state: s };
+      const made = await englishGemini("Return JSON only: {\\\"sentence\\\":\\\"...\\\"}. Make one very simple English sentence, maximum 8 words, at CEFR level " + book.level + " using the word " + word.english + ". Use familiar topics if appropriate: " + book.topics.join(", ") + ".");
+      s.step = "sentence"; s.wordId = word.id; s.sentence = String(made.sentence || "");
+      return { text: "Переведи на русский: " + s.sentence, state: s };
+    } else if (/нов|учу|изуч/i.test(lower)) { s.step = "direction"; s.mode = "new"; return { text: "Скажи направление: «с английского на русский» или «с русского на английский».", state: s };
+    } else if (/повтор|старые|изученные/i.test(lower)) { s.step = "direction"; s.mode = "repeat"; return { text: "Скажи направление: «с английского на русский» или «с русского на английский».", state: s }; }
+    return { text: englishMenu(), state: s };
+  }
+  if (s.step === "add") {
+    const pairs = parseEnglishPairs(text);
+    if (!pairs.length) return { text: "Назови слово и перевод через тире: apple — яблоко. Несколько пар раздели точкой с запятой.", state: s };
+    let added = 0;
+    for (const pair of pairs) if (!book.words.some(w => normalizeAnswer(w.english) === normalizeAnswer(pair.english)) && book.words.length < 1000) {
+      book.words.push({ id: randomUUID(), english: pair.english, translations: pair.translations, status: "new", tries: 0, correct: 0, streak: 0 }); added++;
+    }
+    await saveEnglish(path, book); s.step = "menu";
+    return { text: "Добавил " + added + (added === 1 ? " слово. " : " слов. ") + englishMenu(), state: s };
+  }
+  if (s.step === "direction") {
+    s.direction = /русск.*англ|на английский/i.test(lower) ? "ru_en" : /англ.*русск|на русский/i.test(lower) ? "en_ru" : "";
+    if (!s.direction) return { text: "Скажи «с русского на английский» или «с английского на русский».", state: s };
+    s.step = "quiz"; s.asked = []; s.score = 0; s.total = 0;
+  }
+  if (s.step === "quiz") {
+    if (s.wordId) {
+      const prev = book.words.find(w => w.id === s.wordId);
+      if (prev) {
+        const expected = s.direction === "ru_en" ? [prev.english] : prev.translations;
+        const correct = expected.some(x => normalizeAnswer(x) === normalizeAnswer(text));
+        prev.tries++; s.total++;
+        if (correct) { prev.correct++; prev.streak++; prev.status = prev.streak >= 3 ? "mastered" : "learning"; s.score++; }
+        else { prev.streak = 0; if (prev.status !== "new") prev.status = "learning"; }
+        await saveEnglish(path, book);
+        s.feedback = correct ? "Верно! " : "Пока нет. Правильный ответ: " + expected.join(" / ") + ". ";
+      }
+    }
+    if (s.asked.length >= 5) { s.step = "menu"; return { text: (s.feedback || "") + "Раунд окончен: " + s.score + " из " + s.total + ". " + englishMenu(), state: s }; }
+    const chosen = book.words.filter(w => s.mode === "new" ? w.status === "new" : true).filter(w => !s.asked.includes(w.id)).sort((a,b) => a.streak - b.streak || a.tries - b.tries)[0];
+    if (!chosen) { s.step = "menu"; return { text: (s.feedback || "") + (s.mode === "new" ? "Новых слов пока нет. Сначала добавь слова. " : "Повторять пока нечего. ") + englishMenu(), state: s }; }
+    const feedback = s.feedback || "";
+    s.wordId = chosen.id; s.asked.push(chosen.id); s.feedback = "";
+    const question = s.direction === "ru_en" ? "Как будет по-английски: " + chosen.translations.join(" или ") + "?" : "Переведи на русский: " + chosen.english + ".";
+    return { text: feedback + question, state: s };
+  }
+  if (s.step === "sentence") {
+    const grade = await englishGemini("Return JSON only: {\\\"correct\\\":true,\\\"feedback\\\":\\\"short Russian feedback\\\",\\\"translation\\\":\\\"best Russian translation\\\"}. Evaluate the user's Russian translation of this sentence fairly for a learner at level " + book.level + ". Sentence: " + s.sentence + ". User translation: " + text + ". Accept equivalent translations.");
+    const word = book.words.find(w => w.id === s.wordId);
+    if (word) { word.tries++; if (grade.correct) { word.correct++; word.streak++; if (word.streak >= 3) word.status = "mastered"; else word.status = "learning"; } else { word.streak = 0; if (word.status !== "new") word.status = "learning"; } await saveEnglish(path, book); }
+    s.step = "menu"; return { text: (grade.correct ? "Хорошо! " : "Почти. ") + String(grade.feedback || "") + (grade.translation ? " Правильно: " + grade.translation + ". " : " ") + englishMenu(), state: s };
+  }
+  s.step = "menu"; return sayMenu();
 }
 
 function errorForUser(error) {
@@ -224,6 +371,18 @@ export default async function handler(req, res) {
       false,
       oldHistory
     ));
+  }
+
+  const englishState = body?.state?.session?.english;
+  if (englishIntent(text, englishState)) {
+    try {
+      const result = await runEnglish(text, body, englishState);
+      return res.status(200).json(aliceResponse(result.text, false, oldHistory, { english: result.state }));
+    } catch (error) {
+      console.warn("English trainer request failed:", error?.message || "unknown error");
+      const message = error?.message === "NO_STORAGE" ? "Хранилище слов пока не подключено к Vercel." : error?.message === "NO_USER" ? "Войди в аккаунт Яндекса и запусти навык ещё раз, чтобы сохранить прогресс." : "Не получилось открыть тренажёр. Попробуй ещё раз чуть позже.";
+      return res.status(200).json(aliceResponse(message, false, oldHistory, { english: englishState || { active: true, step: "menu" } }));
+    }
   }
 
   try {

@@ -140,7 +140,9 @@ async function askGemini(text, history, searchContext, timeoutMs) {
         "x-goog-api-key": key
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: process.env.GEMINI_USER_PROFILE
+          ? `${SYSTEM_PROMPT}\n\nКраткий профиль пользователя:\n${process.env.GEMINI_USER_PROFILE.trim()}`
+          : SYSTEM_PROMPT }] },
         contents,
         generationConfig: {
           temperature: 0.5,
